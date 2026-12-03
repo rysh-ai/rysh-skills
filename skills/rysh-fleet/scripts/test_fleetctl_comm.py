@@ -45,6 +45,15 @@ def _install_ryshfan_stub():
         m.calls.append(("cmd_to_pane", pane["id"], command))
         return "ran"
     m.cmd_to_pane = cmd_to_pane
+
+    # the real one sends `##claude …` to the pane with rysh exec --pane-id and
+    # reads the session id (the pane id) from rysh's reply; the stub records it
+    def claude_launch(env, pane, args, cwd, prompt_path, fresh=True):
+        line = "##claude" + (" --fresh-session" if fresh else "") + (f" --cwd {cwd}" if cwd else "") \
+            + f" --prompt-file {prompt_path}" + (f" {args}" if args else "")
+        m.calls.append(("rysh_exec", pane["id"], line))
+        return {"session_id": pane["id"], "output": f"session id : {pane['id']}", "cwd": cwd, "cwd_via": "flag"}
+    m.claude_launch = claude_launch
     m.fanout_dir = lambda env: env["fanout"]
     m.session_record = lambda workspace, session: {}
     # NOT installed in sys.modules here: fleetctl_testing loads fleetctl against it
@@ -186,7 +195,8 @@ class Launch(_Base):
         res = fleetctl.start_agent(env, {"id": "pane-claude-uuid"}, "brief", None,
                                    "--dangerously-skip-permissions", "claude", "alpha",
                                    comm="polling-stream")
-        launch = [c for c in STUB.calls if c[0] == "cmd_to_pane"][0][2]
+        launch = [c for c in STUB.calls if c[0] == "rysh_exec"][0][2]
+        self.assertTrue(launch.startswith("##claude "), launch)
         self.assertIn("--settings", launch)
         self.assertIn("--settings", res["launch_args"],
                       "the settings must be in the STAMPED args, or a resumed claude loses them")
@@ -205,9 +215,11 @@ class Launch(_Base):
         res = fleetctl.start_agent(env, {"id": "pane-claude-uuid"}, "brief", None,
                                    "--dangerously-skip-permissions", "claude", "alpha",
                                    comm="input-stream")
-        launch = [c for c in STUB.calls if c[0] == "cmd_to_pane"][0][2]
+        launch = [c for c in STUB.calls if c[0] == "rysh_exec"][0][2]
         self.assertNotIn("--settings", launch)
         self.assertEqual(res["launch_args"], "--dangerously-skip-permissions")
+        self.assertEqual([c for c in STUB.calls if c[0] == "cmd_to_pane"], [],
+                         "nothing is typed into a claude pane's shell at launch")
 
     def test_polling_codex_arms_thread_discovery(self):
         env, _ = make_env(self.tmp, "polling-stream")

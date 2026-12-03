@@ -85,7 +85,7 @@ family's usage.
 
 ---
 
-## Six rules
+## Seven rules
 
 **1. Never send a command to your own pane.** `##cmd pane --pane $RYSH_PANE …`
 types into *this* claude's composer and presses Enter, so the "command" arrives
@@ -157,6 +157,19 @@ live agent. `##cron add` schedules work that runs when nobody is watching.
 Confirm before any of them, every time — approval for one is not approval for
 the next.
 
+**7. Start a claude with `##claude`, never by typing `claude …`.** A claude in a pane is
+started by rysh's own verb — `##claude` in this pane, `##pane new --claude <prompt>` for a
+new pane, or `rysh exec --pane-id <pane> -- '##claude --cwd /abs/dir --prompt-file /abs/brief.md'`
+for another pane. rysh then pins the session id to the pane id, records what a restart
+needs (`agent.kind/cwd/args`, `agent.parent`), applies the active `##claude account`,
+the sandbox, the agent limits and the environment scrub. A `claude --session-id …` line
+typed into a shell with `##cmd` or `rysh send` gets none of that and is not brought back
+after a restart. `--session-id`, `--resume` and `--continue` are refused on the `##claude`
+line (use `##claude new` or `--fresh-session`); `##claude` adds
+`--dangerously-skip-permissions` unless you pass a permission flag, so
+`--permission-mode default` is the user's own mode. `/rysh-fanout` and `/rysh-fleet`
+already launch this way.
+
 And: deletes are irreversible and take processes with them. `##pane delete`,
 `##tab delete`, `##lane delete`, `##panegroup delete` end whatever was running
 in there. `##worktree remove` preserves a dirty tree but drops a clean one.
@@ -174,6 +187,7 @@ in there. `##worktree remove` preserves a dirty tree but drops a clean one.
 | `##pane meta` | per-pane notes for whoever drives it | `##pane meta list`, `##pane meta set <k> <v>`, `##pane list --meta` |
 | `##pane sync` | whether web clients repaint a pane live (off = pane keeps running, browser holds its last screen) | `##pane sync off --pane <ref>`, `##pane sync off --all` (spares your pane + boards), `##pane sync on --all`, `##pane sync list` |
 | `##pane new --claude` | a pane running claude, session id recorded | `##pane new --claude review the diff` |
+| `##claude` | start / resume claude **in a pane** — the only way to start one | `##claude`, `##claude new`, `##claude --fresh-session`, `rysh exec --pane-id <p> -- '##claude --cwd <d> --prompt-file <f>'`, `##claude account` |
 | `##cmd` | run bash across a scope | `##cmd stack pwd`, `##cmd ws --running shell git status -s`, `##cmd stack --capture make test`, `##cmd capture <pane>` |
 | `##mode` | a pane's input modes | `##mode list`, `##mode new prompt`, `##mode delete chat` |
 | `##llm` / `##<scope> model` | model selection and its hierarchy | `##llm status`, `##llm list`, `##llm scopes`, `##pane model <p>/<n>` |

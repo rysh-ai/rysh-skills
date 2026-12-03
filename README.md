@@ -104,10 +104,14 @@ regardless of its own working directory.
   matters too; the helpers resolve it for you.
 - Python 3 (stdlib only).
 - **rysh v0.2.11 or later.** The fleet status ledger, `rysh fleet watch`, the goal
-  executor and `rysh peer` are not in earlier releases.
+  executor and `rysh peer` are not in earlier releases. `rysh-fanout start` and a
+  `rysh-fleet` claude launch go through `##claude` (sent to the child pane with
+  `rysh exec --pane-id`); `##claude --cwd` needs a rysh built on or after
+  **2026-12-03** — on an older daemon the helpers move the pane's shell first.
 
 The child sessions that `rysh-fanout` and `rysh-fleet` launch today are `claude`
-sessions. The skills themselves are agent-agnostic — Claude Code and Codex both read
+sessions, started by rysh's own `##claude` verb, never by a typed `claude …` line.
+The skills themselves are agent-agnostic — Claude Code and Codex both read
 them and can drive rysh equally — but spawning a Codex child is not wired up yet.
 
 ---

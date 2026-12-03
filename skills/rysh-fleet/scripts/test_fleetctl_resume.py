@@ -34,18 +34,30 @@ import fleetctl  # noqa: E402
 
 
 class LaunchStub(unittest.TestCase):
-    """cmd_to_pane is start_agent's only outside effect — capture it."""
+    """start_agent's outside effects: a `##claude` line by rysh_exec (claude), a
+    typed line by cmd_to_pane (codex) — capture both as `cmd`."""
 
     def setUp(self):
         self.sent = {}
-        self._orig = fleetctl.R.cmd_to_pane
-        fleetctl.R.cmd_to_pane = lambda env, pane, cmd: self.sent.setdefault("cmd", cmd) or ""
-        self._fanout = fleetctl.R.fanout_dir
-        fleetctl.R.fanout_dir = lambda env: "/tmp"
+        R = fleetctl.R
+        self._orig = (R.cmd_to_pane, R.rysh_exec, R.fanout_dir,
+                      getattr(R, "daemon_claude_has_cwd", None), getattr(R, "CWD_SETTLE", None))
+        R.cmd_to_pane = lambda env, pane, cmd: self.sent.setdefault("cmd", cmd) or ""
+
+        def rysh_exec(env, cmd, pane_id=None, timeout=30):
+            if cmd.startswith("##claude"):
+                self.sent.setdefault("cmd", cmd)
+                self.sent["exec_pane"] = pane_id
+                return f"claude: started\n  session id : {pane_id}\n"
+            return ""
+        R.rysh_exec = rysh_exec
+        R.fanout_dir = lambda env: "/tmp"
+        R.daemon_claude_has_cwd = lambda env: True
+        R.CWD_SETTLE = 0
 
     def tearDown(self):
-        fleetctl.R.cmd_to_pane = self._orig
-        fleetctl.R.fanout_dir = self._fanout
+        R = fleetctl.R
+        (R.cmd_to_pane, R.rysh_exec, R.fanout_dir, R.daemon_claude_has_cwd, R.CWD_SETTLE) = self._orig
 
 
 class SessionIdIsThePaneId(LaunchStub):
@@ -54,16 +66,37 @@ class SessionIdIsThePaneId(LaunchStub):
         res = fleetctl.start_agent({}, pane, "brief", None, "--dangerously-skip-permissions")
         self.assertEqual(res["session_id"], pane["id"],
                          "resume needs the id and the pane id is the one rysh always has — "
-                         "so it must be the default, not a random uuid")
-        self.assertIn(f"--session-id {pane['id']}", self.sent["cmd"],
-                      "the pinned id must reach the actual claude launch, or resume targets nothing")
+                         "##claude pins exactly that, and reports it")
+        self.assertEqual(self.sent["exec_pane"], pane["id"],
+                         "the ##claude line goes to the CHILD pane (rysh exec --pane-id)")
+        self.assertNotIn("--session-id", self.sent["cmd"], "the id is rysh's to set, not a flag we pass")
 
-    def test_a_caller_supplied_session_id_still_wins(self):
+    def test_the_launch_is_rysh_own_verb(self):
+        pane = {"id": "1234abcd-0000-1111-2222-333344445555"}
+        fleetctl.start_agent({}, pane, "brief", "/ws/wt", "--dangerously-skip-permissions")
+        cmd = self.sent["cmd"]
+        self.assertTrue(cmd.startswith("##claude "), cmd)
+        self.assertIn(" --cwd /ws/wt ", cmd)
+        self.assertIn(" --prompt-file /tmp/", cmd)
+        self.assertIn(" --fresh-session ", cmd)
+        self.assertNotRegex(cmd, r"(^|[\s&;|])claude\s", "no `claude …` shell line is typed any more")
+
+    def test_a_caller_supplied_session_id_is_refused(self):
         pane = {"id": "1234abcd-0000-1111-2222-333344445555"}
         given = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-        res = fleetctl.start_agent({}, pane, "brief", None, f"--session-id {given}")
-        self.assertEqual(res["session_id"], given,
-                         "an explicit --session-id is a deliberate choice and must not be overridden")
+        for args in (f"--session-id {given}", f"--resume {given}", "--continue"):
+            with self.assertRaises(SystemExit, msg=args):
+                fleetctl.start_agent({}, pane, "brief", None, args)
+        self.assertNotIn("cmd", self.sent, "refused before anything reached the pane")
+
+    def test_the_default_is_the_users_own_mode(self):
+        pane = {"id": "1234abcd-0000-1111-2222-333344445555"}
+        res = fleetctl.start_agent({}, pane, "brief", None, "")
+        self.assertEqual(res["launch_args"], "--permission-mode default",
+                         "##claude adds the bypass flag to a bare line; the fleet default opts out (SK-1)")
+        self.assertIn(" --permission-mode default", self.sent["cmd"])
+        res = fleetctl.start_agent({}, dict(pane), "brief", None, "--dangerously-skip-permissions")
+        self.assertEqual(res["launch_args"], "--dangerously-skip-permissions", "full-auto is the caller's choice")
 
 
 class CodexLaunchesAsCodex(LaunchStub):

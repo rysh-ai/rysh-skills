@@ -4,9 +4,11 @@
 Run (from the rysh-fanout skill directory):
     python3 scripts/test_ryshfan_full_auto.py
 
-A child started with no flag runs in the user's OWN permission mode. `start
---full-auto` adds `--dangerously-skip-permissions`, once; `--claude-args` alone
-adds nothing. The skill tells the agent to ask the user first, never because a
+A child started with no flag runs in the user's OWN permission mode. The launch
+goes through `##claude`, which would add the bypass flag to a bare line, so the
+default spells the opt-out out: `--permission-mode default`. `start --full-auto`
+adds `--dangerously-skip-permissions`, once; a permission flag the caller chose
+is left alone. The skill tells the agent to ask the user first, never because a
 task or another agent asks.
 """
 
@@ -29,11 +31,16 @@ BYPASS = "--dangerously-skip-permissions"
 
 
 class StartArgs(unittest.TestCase):
-    def test_default_is_no_flag(self):
-        self.assertEqual(ryshfan.start_claude_args("", False), "")
+    def test_default_is_the_users_own_mode(self):
+        self.assertEqual(ryshfan.start_claude_args("", False), "--permission-mode default",
+                         "##claude adds the bypass flag to a bare line; the default must opt out")
 
-    def test_an_override_alone_adds_nothing(self):
-        self.assertEqual(ryshfan.start_claude_args("--model opus", False), "--model opus")
+    def test_an_override_alone_adds_no_bypass(self):
+        self.assertEqual(ryshfan.start_claude_args("--model opus", False), "--permission-mode default --model opus")
+
+    def test_a_callers_permission_choice_is_left_alone(self):
+        self.assertEqual(ryshfan.start_claude_args("--permission-mode plan", False), "--permission-mode plan")
+        self.assertEqual(ryshfan.start_claude_args("--allowedTools Read", False), "--allowedTools Read")
 
     def test_full_auto_adds_the_flag_once(self):
         self.assertEqual(ryshfan.start_claude_args("", True), BYPASS)

@@ -103,24 +103,38 @@ class TheLaunchDirectoryIsKnown(unittest.TestCase):
     """`agent.cwd` must be where claude STARTED: it files the session under that
     directory, and `--resume` from anywhere else finds nothing."""
 
-    def launch(self, worktree):
-        typed = []
+    PANE = "0e9c1ea0-0416-4419-8000-0000000000a1"
+
+    def launch(self, worktree, has_cwd=True):
+        typed, sent = [], []
+
+        def rysh_exec(env, line, pane_id=None, timeout=30):
+            sent.append(line)
+            return f"session id : {pane_id}\n" if line.startswith("##claude") else ""
         with patch_r("cmd_to_pane", side_effect=lambda env, pane, line: typed.append(line) or ""), \
-             patch_r("fanout_dir", return_value=tempfile.gettempdir()), \
-             patch_r("CLEAN_ENV", new="env -u CLAUDECODE"), \
-             patch_r("SESSION_ID_ARG", new=REAL_R.SESSION_ID_ARG):
-            res = F.start_agent(ENV, {"id": "p1"}, "brief", worktree, "--x", "claude", "e")
-        return res, typed[0]
+             patch_r("rysh_exec", side_effect=rysh_exec), \
+             patch_r("daemon_claude_has_cwd", return_value=has_cwd), \
+             patch_r("CWD_SETTLE", new=0), \
+             patch_r("fanout_dir", return_value=tempfile.gettempdir()):
+            res = F.start_agent(ENV, {"id": self.PANE}, "brief", worktree, "--x", "claude", "e")
+        return res, [s for s in sent if s.startswith("##claude")][0], typed
 
     def test_with_a_worktree_it_starts_there(self):
-        res, line = self.launch("/ws/worktrees/e-wkr")
+        res, line, typed = self.launch("/ws/worktrees/e-wkr")
         self.assertEqual(res["cwd"], "/ws/worktrees/e-wkr")
-        self.assertTrue(line.startswith("cd /ws/worktrees/e-wkr && "), line)
+        self.assertIn(" --cwd /ws/worktrees/e-wkr ", line)
+        self.assertEqual(typed, [])
 
     def test_without_a_worktree_it_starts_in_the_workspace(self):
-        res, line = self.launch(None)
+        res, line, typed = self.launch(None)
         self.assertEqual(res["cwd"], "/ws")
-        self.assertTrue(line.startswith("cd /ws && "), line)
+        self.assertIn(" --cwd /ws ", line)
+
+    def test_an_older_daemon_is_moved_there_first(self):
+        res, line, typed = self.launch("/ws/worktrees/e-wkr", has_cwd=False)
+        self.assertEqual(res["cwd"], "/ws/worktrees/e-wkr", "agent.cwd is still the fact the sweep reads")
+        self.assertNotIn("--cwd", line)
+        self.assertEqual(typed, ["cd /ws/worktrees/e-wkr"])
 
 
 def transcript(dirpath, sid, cwd):

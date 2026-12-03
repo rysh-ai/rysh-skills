@@ -13,22 +13,22 @@ existing importers.
 
 FAKE values only, in environments built FROM SCRATCH (the parent's environment
 is never copied, so no real value can enter). No stub is named like a tool or
-put on PATH: stubs are invoked by absolute path, and the agent word
-in a captured spawn string is swapped for a stub by absolute path.
+put on PATH.
 
-The end-to-end case needs a real rysh binary with exec-clean: set
-RYSH_EXEC_CLEAN_BIN=/abs/path/to/that/binary (else that one case is skipped).
+A claude member is no longer started by a typed shell line at all: fleetctl
+sends `##claude …` to the pane (rysh exec --pane-id) and the daemon applies
+its own exec-clean. The second class checks exactly that. clean_env stays for
+codex, which is still typed.
 """
 
 import importlib.util
 import os
-import re
 import shlex
-import subprocess
 import sys
 import tempfile
 import types
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RYSHFAN = os.path.join(HERE, "..", "..", "rysh-fanout", "scripts", "ryshfan.py")
@@ -106,8 +106,12 @@ class CleanEnvChoosesByBinary(unittest.TestCase):
             REAL.discover = orig
 
 
-class RealSpawnStringIsScrubbed(unittest.TestCase):
-    """fleetctl.start_agent's REAL spawn string, run under `sh -c` from scratch."""
+class TheClaudeLaunchIsNotAShellString(unittest.TestCase):
+    """fleetctl.start_agent starts a claude with rysh's own verb: a `##claude …`
+    line sent to the child pane by `rysh exec --pane-id`. The environment scrub
+    is then the daemon's own (exec-clean inside rysh), not a prefix typed into a
+    shell — so there is no spawn string to run under `sh -c` any more, and the
+    test is that NO such string reaches the pane."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -116,90 +120,41 @@ class RealSpawnStringIsScrubbed(unittest.TestCase):
         self.launch = os.path.join(t, "launch")
         for d in (self.fanout, self.launch):
             os.mkdir(d)
-        # the agent stub: an absolute path, NOT named claude. It
-        # prints SET/UNSET per name via ${NAME:+x} — never a value.
-        self.stub = os.path.join(t, "agent-env-probe")
-        body = "#!/bin/sh\necho AGENT_STUB_RAN\n"
-        for n in NEW_5 + ["FOO_TOKEN", "RYSH_PANE", "FAKE_CONTROL"]:
-            body += f'if [ -n "${{{n}:+x}}" ]; then echo {n}=SET; else echo {n}=UNSET; fi\n'
-        _write(self.stub, body)
         R = types.ModuleType("ryshfan")
         R.__dict__.update({k: v for k, v in vars(REAL).items() if not k.startswith("__")})
-        R.clean_env = REAL.clean_env
-        self.calls = []
-        R.cmd_to_pane = lambda env, pane, command: (self.calls.append(command), "recorded")[1]
+        self.typed, self.sent = [], []
+        R.cmd_to_pane = lambda env, pane, command: (self.typed.append(command), "recorded")[1]
         R.fanout_dir = lambda env: self.fanout
-
-        def refuse(*a, **k):
-            raise AssertionError("rysh_exec reached in a test")
-        R.rysh_exec = refuse
+        # claude_launch's globals are REAL's: patch the real module's seams
+        for name, value in (("rysh_exec", self._rysh_exec), ("cmd_to_pane", R.cmd_to_pane),
+                            ("daemon_claude_has_cwd", lambda env: True), ("CWD_SETTLE", 0)):
+            patcher = unittest.mock.patch.object(REAL, name, value, create=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         sys.path.insert(0, HERE)
         from fleetctl_testing import load_fleetctl_with_stub
         self.fleetctl = load_fleetctl_with_stub(R, "fleetctl__test_clean_env_aws")
 
+    def _rysh_exec(self, env, command, pane_id=None, timeout=30):
+        self.sent.append((command, pane_id))
+        return f"session id : {pane_id}\n" if command.startswith("##claude") else ""
+
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _env(self):
-        env = {"PATH": SYS_PATH, "FAKE_CONTROL": "1", "RYSH_PANE": "FAKE-pane", "FOO_TOKEN": "FAKE-tok"}
-        env.update({n: f"FAKE-SENTINEL-{n}" for n in NEW_5})
-        return env
-
-    def _run(self, captured):
-        # swap the AGENT word (not exec-clean's own `--agent claude`) for the stub
-        line = captured.replace("--agent claude", "--agent \x00C")
-        line = re.sub(r"(^|[\s;&|])claude(\s)", r"\1" + self.stub.replace("\\", "\\\\") + r"\2", line)
-        line = line.replace("\x00C", "claude")
-        r = subprocess.run(["sh", "-c", line], env=self._env(), cwd=self.tmp.name,
-                           capture_output=True, text=True, timeout=60)
-        self.assertNotIn("FAKE-", r.stdout + r.stderr)
-        return r
-
-    def _spawn(self, binpath):
-        REAL._STATIC_PREFIX.clear()
-        self.fleetctl.start_agent({"workspace": self.launch, "fanout": self.fanout, "bin": binpath},
-                                  {"id": PANE_ID, "name": "t"}, "fake prompt",
-                                  self.launch, "--dangerously-skip-permissions",
-                                  agent="claude", fleet="t")
-        self.assertEqual(len(self.calls), 1, "exactly one command to the pane")
-        return self.calls[-1]
-
-    def test_old_binary_spawn_unsets_the_legacy_names(self):
-        old = os.path.join(self.tmp.name, "rysh-old-stub")
-        _write(old, "#!/bin/sh\nexit 2\n")
-        captured = self._spawn(old)
-        self.assertTrue(captured.startswith(f"cd {shlex.quote(self.launch)} && {REAL._LEGACY_CLEAN_ENV} claude "), captured)
-        out = self._run(captured).stdout.split()
-        self.assertIn("AGENT_STUB_RAN", out)
-        for n in NEW_5:
-            self.assertIn(f"{n}=UNSET", out)
-        self.assertIn("FAKE_CONTROL=SET", out)
-
-    @unittest.skipUnless(os.environ.get("RYSH_EXEC_CLEAN_BIN"), "set RYSH_EXEC_CLEAN_BIN to a rysh binary with exec-clean")
-    def test_real_exec_clean_spawn_drops_names_and_patterns(self):
-        binpath = os.environ["RYSH_EXEC_CLEAN_BIN"]
-        captured = self._spawn(binpath)
-        self.assertIn(f"{shlex.quote(binpath)} exec-clean --agent claude -- claude ", captured)
-        r = self._run(captured)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        out = r.stdout.split()
-        self.assertIn("AGENT_STUB_RAN", out)
-        for n in NEW_5 + ["FOO_TOKEN"]:
-            self.assertIn(f"{n}=UNSET", out)          # exact names AND the *_TOKEN pattern
-        for n in ("RYSH_PANE", "FAKE_CONTROL"):
-            self.assertIn(f"{n}=SET", out)
-        # (d) on the root side: the codex prefix IS the binary's generated list
-        gen = subprocess.run([binpath, "exec-clean", "--print-static"], capture_output=True, text=True,
-                             env={"PATH": SYS_PATH}, timeout=10).stdout.strip()
-        self.assertTrue(gen.startswith("env -u "))
-        self.assertEqual(REAL.clean_env({"bin": binpath}, "codex"), gen)
-
-    def test_control_without_any_prefix_would_be_set(self):
-        # Positive control: the stub with no prefix sees every fake.
-        r = subprocess.run(["sh", "-c", self.stub], env=self._env(), cwd=self.tmp.name,
-                           capture_output=True, text=True, timeout=30)
-        for n in NEW_5 + ["FOO_TOKEN", "FAKE_CONTROL"]:
-            self.assertIn(f"{n}=SET", r.stdout.split())
+    def test_no_claude_word_is_typed_into_the_pane(self):
+        res = self.fleetctl.start_agent({"workspace": self.launch, "fanout": self.fanout, "bin": "rysh"},
+                                        {"id": PANE_ID, "name": "t"}, "fake prompt",
+                                        self.launch, "--dangerously-skip-permissions",
+                                        agent="claude", fleet="t")
+        self.assertEqual(self.typed, [], "nothing is typed into the pane's shell")
+        lines = [c for c, _ in self.sent if c.startswith("##claude")]
+        self.assertEqual(len(lines), 1, self.sent)
+        self.assertEqual(self.sent[-1][1], PANE_ID, "sent to the child pane: rysh exec --pane-id")
+        self.assertNotRegex(lines[0], r"(^|[\s;&|])claude\s", lines[0])
+        self.assertNotIn("exec-clean", lines[0], "the scrub is rysh's, applied inside the daemon")
+        self.assertNotIn("env -u", lines[0])
+        self.assertEqual(res["session_id"], PANE_ID)
 
 
 if __name__ == "__main__":

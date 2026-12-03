@@ -897,48 +897,146 @@ def op_spawn(env: dict, count: int, anchor_ref: str | None, force: bool = False)
     die("panes were not created in time")
 
 
-SESSION_ID_ARG = re.compile(r"--session-id[= ]([0-9a-fA-F-]{36})")
+# --------------------------------------------------------------------------
+# Starting a child: rysh's own verb, `##claude` — never a typed `claude …` line
+#
+# `rysh exec --pane-id <child> -- '##claude …'` starts the agent in that pane.
+# rysh pins the session id (the pane id), records what a restart needs
+# (agent.native/kind/cwd/args, claude.session_id, agent.parent = this pane),
+# applies the active `##claude account`, the workspace sandbox and the agent
+# limits, scrubs the environment (exec-clean), and refuses a pane that is
+# already running something. A `claude …` line typed into the pane's shell gets
+# none of that — above all, rysh cannot bring such a child back after a restart.
+# --------------------------------------------------------------------------
+
+SESSION_ID_ARG = re.compile(r"--session-id[= ]([0-9a-fA-F-]{36})")  # kept: older fleetctls import it
 
 
 FULL_AUTO_ARGS = "--dangerously-skip-permissions"
+# `##claude` adds the bypass flag itself unless the caller chose a permission
+# flag (rysh's nativeAgentApprovalFlags). This is the documented opt-out: the
+# user's own mode.
+PERMISSION_DEFAULT_ARGS = "--permission-mode default"
+APPROVAL_FLAGS = ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
+                  "--permission-mode", "--allowedTools", "--allowed-tools",
+                  "--disallowedTools", "--disallowed-tools", "--tools")
+# claude's own session selectors. rysh puts the pane id on the line, so these
+# are refused there — and here, before any pane is touched.
+SESSION_FLAGS = ("--session-id", "--resume", "-r", "--continue", "-c")
 
 
 def start_claude_args(claude_args: str, full_auto: bool) -> str:
-    """A child's launch args. The default is NO flag: the child runs in the user's
-    own permission mode. `--full-auto` adds the bypass flag, once (SK-1)."""
+    """A child's launch args for `##claude`.
+
+    The default is the user's OWN permission mode (SK-1). `##claude` would add
+    `--dangerously-skip-permissions` to a bare line, so the default here is the
+    opt-out it documents, `--permission-mode default`; a permission flag the
+    caller passed is their choice and is left alone. `--full-auto` adds the
+    bypass flag, once. A session selector is refused: the id is the pane id."""
     args = (claude_args or "").strip()
-    if full_auto and FULL_AUTO_ARGS not in args.split():
-        args = f"{args} {FULL_AUTO_ARGS}".strip()
-    return args
+    fields = args.split()
+    names = {f.split("=", 1)[0] for f in fields}
+    for flag in SESSION_FLAGS:
+        if flag in names:
+            die(f"--claude-args {flag}: rysh pins a child's session id to its pane id; "
+                "it cannot be chosen here")
+    if full_auto:
+        if FULL_AUTO_ARGS not in fields:
+            args = f"{args} {FULL_AUTO_ARGS}".strip()
+        return args
+    if names & set(APPROVAL_FLAGS):
+        return args
+    return f"{PERMISSION_DEFAULT_ARGS} {args}".strip()
+
+
+# What `##claude --cwd` accepts: an absolute, clean path of plain characters
+# (it is typed into the pane's shell), at most 512 bytes — the same rule as
+# `##pane new --claude --cwd`. Any other directory goes the `cd` way.
+CWD_FLAG_RE = re.compile(r"^/[A-Za-z0-9._/-]*$")
+CWD_FLAG_MAX = 512
+# After a `cd` typed into the pane, the time its prompt needs to redraw: rysh
+# reads a pane's cwd as of its last prompt (OSC 7), so a ##claude sent sooner
+# would start — and stamp agent.cwd — in the old directory.
+CWD_SETTLE = 1.5
+SESSION_ID_LINE = re.compile(r"session id\s*:\s*([0-9a-fA-F-]{36})")
+_CWD_FLAG_SUPPORT: dict = {}
+
+
+def cwd_flag_ok(path: str) -> bool:
+    return (bool(path) and len(path) <= CWD_FLAG_MAX and bool(CWD_FLAG_RE.match(path))
+            and os.path.normpath(path) == path)
+
+
+def daemon_claude_has_cwd(env: dict) -> bool:
+    """Whether this daemon's `##claude` takes `--cwd` (its `##help` lists it).
+    One probe per daemon; an older rysh gets the `cd` route instead."""
+    key = (env.get("bin"), env.get("session"))
+    if key not in _CWD_FLAG_SUPPORT:
+        _CWD_FLAG_SUPPORT[key] = "##claude --cwd" in rysh_exec(env, "##help")
+    return _CWD_FLAG_SUPPORT[key]
+
+
+def claude_start_line(args: str, cwd: str, prompt_path: str, fresh: bool = True) -> str:
+    """The `##claude` line for one launch. No shell quoting: a ## line is split on
+    whitespace, and rysh checks --cwd and --prompt-file itself."""
+    parts = ["##claude"]
+    if fresh:
+        parts.append("--fresh-session")
+    if cwd:
+        parts += ["--cwd", cwd]
+    parts += ["--prompt-file", prompt_path]
+    if args:
+        parts.append(args)
+    return " ".join(parts)
+
+
+def claude_launch(env: dict, pane: dict, args: str, cwd: str, prompt_path: str,
+                  fresh: bool = True) -> dict:
+    """Start claude in `pane` with `##claude`, sent to that pane by `rysh exec
+    --pane-id` — which is also what stamps agent.parent = this pane.
+
+    `--fresh-session`: the conversation is new and its id is the pane id, the one
+    id rysh always has, so a restart resumes it with no lookup. A pane that held
+    an earlier conversation under that id gets it moved aside, never deleted
+    (rysh's own rule).
+
+    The directory goes on the line as `--cwd` when this daemon takes the flag and
+    the path is one it accepts; otherwise the pane's shell is moved there first
+    and given CWD_SETTLE to redraw its prompt. Returns the session id rysh
+    printed; a refusal ("nothing was started …") is fatal, in rysh's own words.
+    """
+    cwd = os.path.abspath(cwd) if cwd else ""
+    prompt_path = os.path.abspath(prompt_path)
+    via, line_cwd = "flag", cwd
+    if cwd and not (cwd_flag_ok(cwd) and daemon_claude_has_cwd(env)):
+        cmd_to_pane(env, pane, f"cd {shlex.quote(cwd)}")
+        time.sleep(CWD_SETTLE)
+        via, line_cwd = "cd", ""
+    out = rysh_exec(env, claude_start_line(args, line_cwd, prompt_path, fresh), pane_id=pane["id"])
+    m = SESSION_ID_LINE.search(out)
+    if not m or "nothing was started" in out:
+        die(f"##claude did not start in pane {pane['id'][:8]}:\n{out.strip()}")
+    return {"session_id": m.group(1), "output": out.strip(), "cwd": cwd, "cwd_via": via}
 
 
 def op_start(env: dict, pane: dict, prompt: str, claude_args: str, panes: list[dict] | None = None,
              cwd: str | None = None) -> dict:
-    """Launch claude in the pane with the prompt already supplied as argv.
+    """Start a child claude in the pane with rysh's own verb, `##claude`.
 
-    argv, not typing: a prompt typed into a claude that is still drawing its
-    splash screen is silently dropped, and there is no reliable "ready" signal to
-    wait for. Handing the prompt to the process removes the race entirely — and
-    it is still a normal interactive session, not `-p` headless mode.
-
-    The prompt travels via a file because a ## command line is tokenised on
-    whitespace and re-joined with single spaces, which would mangle any prompt
-    containing runs of spaces or newlines.
-
-    The session id is pinned here rather than read back afterwards: claude only
-    reports the id it chose when it exits, which is exactly too late to follow a
-    child that is still running.
+    The prompt goes as `--prompt-file`: rysh hands it to the process as argv (a
+    prompt typed into a claude that is still drawing its splash screen is
+    silently dropped, and there is no reliable "ready" signal to wait for), as a
+    one-shot that is never replayed on a restore. It travels via a file because
+    a ## command line is tokenised on whitespace and re-joined with single
+    spaces, which would mangle runs of spaces or newlines. It is still a normal
+    interactive session, not `-p` headless mode.
 
     The child runs in cwd (default: this process's own directory). `##new
-    stack` opens panes in the workspace root, so without the cd a supervisor
+    stack` opens panes in the workspace root, so without it a supervisor
     working in another folder gets children that load the root's CLAUDE.md
-    and memory instead of its own.
+    and memory instead of its own. The session id is rysh's: the pane id.
     """
-    where = shlex.quote(cwd or os.getcwd())
-    caller = SESSION_ID_ARG.search(claude_args)
-    session_id = caller.group(1) if caller else str(uuid.uuid4())
-    args = claude_args if caller else f"--session-id {session_id} {claude_args}"
-
+    where = os.path.abspath(cwd or os.getcwd())
     path = os.path.join(fanout_dir(env), f"prompt-{pane['id'][:8]}-{int(time.time())}.txt")
     write_private(path, prompt)
 
@@ -949,10 +1047,11 @@ def op_start(env: dict, pane: dict, prompt: str, claude_args: str, panes: list[d
     name = unique_name(panes if panes is not None else list_panes(env), task)
     rysh_exec(env, f"##pane name {pane['id']} {name}")
 
-    record_session(env, pane, session_id, task)
+    res = claude_launch(env, pane, claude_args, where, path)
+    record_session(env, pane, res["session_id"], task)
     mark_prompted(env, pane)
-    out = cmd_to_pane(env, pane, f'cd {where} && {clean_env(env, "claude")} claude {args} "$(cat {path})"')
-    return {"session_id": session_id, "name": name, "task": task, "output": out.strip()}
+    return {"session_id": res["session_id"], "name": name, "task": task, "cwd": where,
+            "cwd_via": res["cwd_via"], "output": res["output"]}
 
 
 def op_send(env: dict, pane: dict, text: str, settle: float = 1.5) -> dict:
@@ -1120,7 +1219,8 @@ def main() -> None:
     g.add_argument("--prompt")
     g.add_argument("--prompt-file")
     p.add_argument("--claude-args", default="",
-                   help="extra claude launch args (default: none, the user's own permission mode)")
+                   help="extra claude launch args for ##claude (default: none — the child runs in "
+                        "the user's own permission mode, --permission-mode default)")
     p.add_argument("--cwd", default=None,
                    help="directory the child runs in (default: this supervisor's own directory)")
     p.add_argument("--full-auto", action="store_true",

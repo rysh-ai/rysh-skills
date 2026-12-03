@@ -1437,31 +1437,61 @@ def start_agent(env: dict, pane: dict, prompt: str, cwd: str | None,
                 res["codex_discovery"] = f"not armed: {exc}"
         return res
 
-    m = R.SESSION_ID_ARG.search(agent_args)
     # The session id IS the pane id (design 2026-08-11): the fleet-stop verb
     # kills the claude process and `##ansa resume` brings it back with
-    # `claude --resume <session-id>`. Resume needs the id, and the one id
-    # rysh always has for a pane is the pane's own — so pinning it here means
-    # resume never has to look it up, and there is one fact, not two to keep in
-    # step. A caller-supplied --session-id still wins, for the rare resume.
-    session_id = m.group(1) if m else pane["id"]
+    # `claude --resume <session-id>`. Resume needs the id, and the one id rysh
+    # always has for a pane is the pane's own — `##claude` pins exactly that, so
+    # there is one fact, not two to keep in step. A caller's own --session-id is
+    # refused by rysh (and before that, here) for the same reason.
+    for flag in CLAUDE_SESSION_FLAGS:
+        if flag in {f.split("=", 1)[0] for f in agent_args.split()}:
+            die(f"--agent-args {flag}: rysh pins a fleet claude's session id to its pane id; "
+                "it cannot be chosen here")
     # polling-stream: the --settings file joins the LAUNCH ARGS, not just this
     # one command line -- they are stamped as `agent.args`, which is what
     # `##ansa resume` relaunches with. A resumed claude without them would
     # hold every courier delivery behind an approval dialog.
     if is_board_comm(comm) and "--settings" not in agent_args:
         agent_args = f"{agent_args} --settings {shlex.quote(claude_comm_settings(env, pane))}".strip()
-    args = agent_args if m else f"--session-id {session_id} {agent_args}"
+    # `##claude` adds --dangerously-skip-permissions to a bare line; the default
+    # here is the user's own mode (SK-1), so say so unless the caller chose.
+    agent_args = claude_permission_args(agent_args)
     # ALWAYS START IN A KNOWN DIRECTORY (R12). claude files a session under the
     # directory it started in, and the restart sweep resumes with
     # `cd <agent.cwd> && claude --resume <id>` — so the directory has to be a
     # fact, not "wherever the pane's shell happened to be". The member's
     # worktree when it has one, the workspace otherwise.
-    launch_dir = cwd or env.get("workspace")
-    cd_line = f"cd {shlex.quote(launch_dir)} && " if launch_dir else ""
-    out = R.cmd_to_pane(env, pane, f'{cd_line}{R.clean_env(env, "claude")} claude {args} "$(cat {path})"')
-    return {"session_id": session_id, "prompt_file": path, "agent": agent,
-            "cwd": launch_dir, "launch_args": agent_args, "output": out.strip()}
+    launch_dir = os.path.abspath(cwd or env.get("workspace") or os.getcwd())
+    # The launch is rysh's own verb, `##claude`, sent to the pane with `rysh exec
+    # --pane-id` (ryshfan.claude_launch): rysh pins the session id to the pane
+    # id, stamps what the restart sweep reads, applies the account, the sandbox
+    # and the agent limits, and scrubs the environment. fleetctl types no
+    # `claude …` line into a shell.
+    if not hasattr(R, "claude_launch"):
+        die("this rysh-fanout is older than this rysh-fleet (no claude_launch): install the two together")
+    res = R.claude_launch(env, pane, agent_args, launch_dir, path)
+    return {"session_id": res["session_id"], "prompt_file": path, "agent": agent,
+            "cwd": launch_dir, "launch_args": agent_args, "output": res["output"]}
+
+
+# `##claude` adds the bypass flag itself unless one of these is on the line
+# (rysh's nativeAgentApprovalFlags); `--permission-mode default` is the opt-out.
+CLAUDE_APPROVAL_FLAGS = ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
+                         "--permission-mode", "--allowedTools", "--allowed-tools",
+                         "--disallowedTools", "--disallowed-tools", "--tools")
+CLAUDE_PERMISSION_DEFAULT = "--permission-mode default"
+# claude's own session selectors: rysh puts the pane id on the line.
+CLAUDE_SESSION_FLAGS = ("--session-id", "--resume", "-r", "--continue", "-c")
+
+
+def claude_permission_args(agent_args: str) -> str:
+    """The launch args with the user's own permission mode spelled out, unless
+    the caller already chose one (full-auto's bypass flag included)."""
+    agent_args = (agent_args or "").strip()
+    names = {f.split("=", 1)[0] for f in agent_args.split()}
+    if names & set(CLAUDE_APPROVAL_FLAGS):
+        return agent_args
+    return f"{CLAUDE_PERMISSION_DEFAULT} {agent_args}".strip()
 
 
 def agent_args_for(args) -> tuple[str, str]:

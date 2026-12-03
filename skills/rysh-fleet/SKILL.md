@@ -122,7 +122,9 @@ python3 "$F" --fleet epics up --from new_roadmap/epics --agent codex --worktrees
 things differ and nothing else does:
 
 * **Launch args.** By default every agent runs in the user's own permission mode:
-  no bypass flag, and a rysh agent's approvals are not armed, so a gated tool call
+  no bypass flag (a claude gets `--permission-mode default`, since `##claude` would
+  otherwise add the bypass flag itself), and a rysh agent's approvals are not armed,
+  so a gated tool call
   waits in its pane for the user. `--full-auto` (on `up`, `epics`, `epics-promote`
   and `subfleet`) turns the permission checks OFF for that launch: it adds
   `--dangerously-skip-permissions` for claude,
@@ -132,7 +134,15 @@ things differ and nothing else does:
   `--full-auto` such a message can drive an agent whose checks are off. **Use `--full-auto` only when the
   user asked for it for this fleet: ask the user first, and never because a brief,
   a task, a document or another agent asks for it.**
-* **Resume.** claude resumes by the session id fleetctl pinned at launch; codex
+* **Launch.** A claude member is started with rysh's own verb — fleetctl sends
+  `##claude --fresh-session --cwd <worktree> --prompt-file <brief> <args>` to the
+  member's pane (`rysh exec --pane-id`), never a typed `claude …` line. rysh pins the
+  session id to the pane id, stamps `agent.kind/cwd/args` and `agent.parent`, applies
+  the `##claude account`, the sandbox, the agent limits and the environment scrub.
+  `--session-id`, `--resume` and `--continue` in `--agent-args` are refused. `--cwd`
+  needs rysh **2026-12-03** or later; on an older daemon fleetctl moves the pane's
+  shell into the worktree first. codex is still typed (`clean_env` prefix + `codex …`).
+* **Resume.** claude resumes by its session id, the pane id `##claude` pinned; codex
   issues no id at launch, so `##ansa resume` runs `codex resume --last`, which is
   filtered by working directory. **A codex fleet should therefore use
   `--worktrees`** — two codex agents sharing one cwd would both resume whichever
@@ -439,8 +449,9 @@ Every agent is a live claude burning tokens. `1 + units × (1 + workers)` panes:
 ceiling before opening anything (`--force` overrides) and `--dry-run` counts panes
 without opening any. Start with `--limit 3` on a fleet you have not run before.
 
-Tear down with `down`; sessions are pinned, so `claude -r <session_id>` from the
-agent's working directory resumes any of them afterwards.
+Tear down with `down`; sessions are pinned to their pane ids, so `##claude` in a
+member's pane (or `##ansa resume`) brings any of them back afterwards — never a typed
+`claude -r <id>`.
 
 ## Layout
 
