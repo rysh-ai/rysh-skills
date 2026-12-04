@@ -95,47 +95,46 @@ class FullAutoIsExplicit(unittest.TestCase):
     def test_an_override_alone_adds_nothing(self):
         self.assertEqual(fleetctl.agent_args_for(Args(claude_args="--model opus"))[1], "--model opus")
 
-    def test_a_native_agent_takes_no_args_either_way(self):
-        self.assertEqual(fleetctl.agent_args_for(Args(agent="rysh", full_auto=True)), ("rysh", ""))
+    def test_a_native_agent_takes_no_args(self):
+        self.assertEqual(fleetctl.agent_args_for(Args(agent="rysh")), ("rysh", ""))
+
+    def test_full_auto_is_refused_for_a_native_agent(self):
+        # No credentialed route arms a rysh agent's approvals (e7347e2 dropped the
+        # bare bus client); an accepted flag that armed nothing would run a fleet
+        # in a mode nobody chose.
+        with self.assertRaises(SystemExit):
+            fleetctl.agent_args_for(Args(agent="rysh", full_auto=True))
 
 
-class ANativeAgentIsArmedOnlyOnFullAuto(unittest.TestCase):
+class ANativeAgentIsNeverArmedByFleetctl(unittest.TestCase):
+    """A rysh agent's brief goes through the rysh CLI (`rysh send --mode prompt`);
+    its approvals stay the pane's own, and `--full-auto` is refused rather than
+    accepted-and-ignored, because nothing credentialed arms MsgSetRunBudget since
+    the bare bus client was dropped (e7347e2)."""
+
     def setUp(self):
-        self.sent, self.published = {}, []
-        self._cmd, self._nats, self._dir = fleetctl.R.cmd_to_pane, fleetctl.R.Nats, fleetctl.R.fanout_dir
+        self.sent, self.calls = {}, []
+        self._cmd, self._cli, self._dir = fleetctl.R.cmd_to_pane, fleetctl.R.rysh_cli, fleetctl.R.fanout_dir
         fleetctl.R.cmd_to_pane = lambda env, pane, line: self.sent.setdefault("cmd", line) and ""
         fleetctl.R.fanout_dir = lambda env: os.environ.get("TMPDIR", "/tmp")
-        outer = self
-
-        class FakeNats:
-            def __init__(self, host, port):
-                pass
-
-            def publish(self, subject, payload):
-                outer.published.append((subject, json.loads(payload)))
-
-            def close(self):
-                pass
-
-        fleetctl.R.Nats = FakeNats
+        fleetctl.R.rysh_cli = lambda env, args, timeout=30: (self.calls.append(list(args)), "")[1]
 
     def tearDown(self):
-        fleetctl.R.cmd_to_pane, fleetctl.R.Nats, fleetctl.R.fanout_dir = self._cmd, self._nats, self._dir
+        fleetctl.R.cmd_to_pane, fleetctl.R.rysh_cli, fleetctl.R.fanout_dir = self._cmd, self._cli, self._dir
 
-    ENV = {"session": "s", "nats_host": "h", "nats_port": 1}
+    ENV = {"session": "s"}
     PANE = {"id": "1234abcd-0000-1111-2222-333344445555"}
 
     def test_default_delivers_the_brief_and_arms_nothing(self):
         res = fleetctl.start_agent(self.ENV, self.PANE, "BRIEF", None, "", "rysh")
-        self.assertEqual([e["t"] for _, e in self.published], ["MsgPaneExecPrompt"],
-                         "no run budget is set: approvals stay the pane's own")
+        self.assertEqual(self.calls, [["send", "s", "BRIEF", "--pane", self.PANE["id"], "--mode", "prompt"]],
+                         "one credentialed send of the whole brief, no run budget: approvals stay the pane's own")
         self.assertFalse(res.get("auto_approve"))
 
-    def test_full_auto_arms_approvals_first(self):
-        res = fleetctl.start_agent(self.ENV, self.PANE, "BRIEF", None, "", "rysh", full_auto=True)
-        self.assertEqual([e["t"] for _, e in self.published], ["MsgSetRunBudget", "MsgPaneExecPrompt"])
-        self.assertTrue(self.published[0][1]["p"]["auto_approve"])
-        self.assertTrue(res.get("auto_approve"))
+    def test_full_auto_is_refused_and_nothing_is_sent(self):
+        with self.assertRaises(SystemExit):
+            fleetctl.start_agent(self.ENV, self.PANE, "BRIEF", None, "", "rysh", full_auto=True)
+        self.assertEqual(self.calls, [])
 
     def test_the_default_stamps_no_auto_approve(self):
         stamped = []

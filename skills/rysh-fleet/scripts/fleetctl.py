@@ -996,73 +996,61 @@ def start_native_agent(env: dict, pane: dict, prompt: str, cwd: str | None,
        turn), so a fleet started `--worktrees` needs this or every agent edits
        the shared checkout — the isolation the worktree exists to provide, lost
        silently. A CLI agent gets the same thing from `cd <wt> && claude …`.
-    2. Publish the brief as a PROMPT, straight to the pane's inbox.
+    2. Deliver the brief as a PROMPT with `rysh send <session> <brief> --pane <id>
+       --mode prompt`.
 
-    THE BRIEF GOES OVER THE BUS, NOT THROUGH A `##` LINE. `##ansa prompt` would
-    be the obvious route and it is the wrong one: a `##` command is a single
-    line, and a brief is forty of them with backticks and quotes. Publishing
-    MsgPaneExecPrompt is the same message ANSA itself sends after its F-25
-    routing decision, so this is that path minus the line-oriented parser — the
-    whole brief arrives verbatim, exactly as argv delivers it to a claude.
+    THE BRIEF GOES THROUGH THE RYSH CLI, NOT A `##` LINE AND NOT A BUS CLIENT OF
+    OUR OWN. `##ansa prompt` is a single line and a brief is forty of them with
+    backticks and quotes; `rysh send --mode prompt` takes the whole brief as one
+    argv string and the daemon delivers it to the pane's own agent verbatim. The
+    bare NATS client this used to publish with was dropped in e7347e2: the daemon
+    refuses an anonymous connection (Authorization Violation) and a refused
+    publish is lost silently, which is how every `--agent rysh` fleet since then
+    started with no brief at all. The CLI carries the session credential.
 
-    WITH `--full-auto` THE APPROVALS ARE ARMED FIRST, AND THAT IS ORDERED.
-    Without it the pane keeps its own approval settings: the agent stops at its
-    first gated tool call on `[y]es [Y]es always [n]o` for the user to answer —
-    the user's own permission mode, which is the default (SK-1).
-    `MsgSetRunBudget{auto_approve}` is the native equivalent of
-    `--dangerously-skip-permissions`, and it must land BEFORE the prompt: the
-    flag is copied onto each orchestrator when the LEG SPAWNS, so arming a run
-    that is already in flight changes nothing (verified live 2026-08-12 — three
-    agents stayed on `waiting_approval` through an arm sent mid-run). ryshfan's
-    publish round-trips a PING, so the two publishes below are ordered on the
-    wire rather than hopefully ordered.
+    `--full-auto` IS REFUSED FOR A RYSH AGENT. Arming its approvals is
+    `MsgSetRunBudget{auto_approve, auto_approve_persist}` on the pane's
+    llm_prompt_execution inbox, and it has to land BEFORE the prompt (the flag is
+    copied onto each orchestrator when the leg spawns; verified live 2026-08-12).
+    No rysh CLI verb or `##` command sends that message today, so there is no
+    credentialed way to arm it, and delivering the brief un-armed under a flag
+    that promises the opposite would start a fleet that stops at its first gated
+    tool call with nobody watching. So the refusal is up front (agent_args_for,
+    and again here), the pane keeps its own approval settings, and the arm is a
+    rysh-cli backlog item (`##ansa approve <pane>`).
     """
+    if full_auto:
+        die("--full-auto with --agent rysh: no credentialed route arms a rysh agent's approvals "
+            "(the bare bus client was dropped in e7347e2; rysh-cli has no ##ansa approve yet). "
+            "Start without --full-auto, or use --agent claude.")
     if cwd:
         R.cmd_to_pane(env, pane, f"cd {cwd}")
-    nc = R.Nats(env["nats_host"], env["nats_port"])
-    try:
-        # auto_approve_persist makes the grant ACTOR-level: without it the
-        # daemon cleared auto-approve on EVERY terminal outcome (a clean finish
-        # included), so a fleet agent was approval-free for exactly one turn
-        # and its second work order stalled gated. An older daemon that does
-        # not know the field ignores it and keeps the old one-turn behaviour —
-        # the ANSA per-prompt re-arm still covers that binary.
-        if full_auto:
-            nc.publish(f"{env['session']}.pane.{pane['id']}.llm_prompt_execution.inbox",
-                       R.envelope("MsgSetRunBudget",
-                                  {"auto_continue": False, "auto_approve": True,
-                                   "auto_approve_persist": True}))
-        nc.publish(f"{env['session']}.pane.{pane['id']}.inbox",
-                   R.envelope("MsgPaneExecPrompt", {"prompt": prompt}))
-    finally:
-        nc.close()
+    R.rysh_cli(env, ["send", env["session"], prompt, "--pane", pane["id"], "--mode", "prompt"])
     return {"session_id": "", "prompt_file": path, "agent": "rysh",
-            "auto_approve": bool(full_auto),
-            "output": "brief delivered as a prompt (no process)"}
+            "auto_approve": False,
+            "output": "brief delivered as a prompt (rysh send --mode prompt; no process)"}
 
 
 def native_run_status(env: dict, pane_id: str) -> dict:
     """Ask a pane's own agent what it is doing.
 
-    The same request `##ansa kill` uses to decide whether a program-less pane is
-    idle or working — one fact, one source. A pane that does not answer has
-    nothing running in it, which is why a timeout returns the idle shape rather
-    than raising: silence here is an answer, not a failure.
+    `rysh wait --until any --json` answers at once with the pane's current state
+    (idle / working / needs-you …) and carries the session credential; the bare
+    `MsgGetRunStatus` request this sent before was refused by the daemon after
+    e7347e2. A pane that does not answer has nothing running in it, which is why
+    a failure returns the idle shape rather than raising: silence here is an
+    answer, not a failure.
     """
-    nc = None
     try:
-        nc = R.Nats(env["nats_host"], env["nats_port"])
-        raw = nc.request(f"{env['session']}.pane.{pane_id}.llm_prompt_execution.inbox",
-                         R.envelope("MsgGetRunStatus", {}), timeout=1.5)
-        body = json.loads(raw).get("p", {}) or {}
+        raw = R.rysh_cli(env, ["wait", "--session", env["session"], "--pane-id", pane_id,
+                               "--until", "any", "--timeout", "3s", "--json"], timeout=15)
+        st = json.loads(raw.strip().splitlines()[-1])
     except Exception:
         return {"in_flight": False, "paused": False, "answered": False}
-    finally:
-        if nc is not None:
-            nc.close()
-    return {"in_flight": bool(body.get("in_flight")),
-            "paused": bool(body.get("paused")),
-            "answered": True}
+    state = str(st.get("state") or st.get("activity") or "").lower()
+    needs_you = bool(st.get("needs_you"))
+    return {"in_flight": state not in ("", "idle", "exited") and not needs_you,
+            "paused": needs_you, "answered": True, "state": state}
 
 
 # --------------------------------------------------------------------------
@@ -1263,16 +1251,17 @@ def arm_codex_discovery(env: dict, pane_id: str, cwd: str, launched_at: int) -> 
     discovers it for `##codex` panes (handleDiscoverCodexSession) and stamps
     `codex.session_id`; a fleet launches through `##cmd`, so it arms the same
     discovery by hand. Best-effort: `verify` reports a pane that never got one.
+
+    There is no credentialed route for it today: the message went over the bare
+    bus client dropped in e7347e2 (the daemon refuses an anonymous connection),
+    and `##codex` has no --prompt-file for a fleet to launch through instead. So
+    this raises with the reason and the caller records
+    `codex_discovery: not armed: …`; board comm for a codex fleet has no thread
+    id until rysh-cli grows the verb (backlog).
     """
-    nc = R.Nats(env["nats_host"], env["nats_port"])
-    try:
-        nc.publish(f"{env['session']}.ws.inbox",
-                   R.envelope("MsgDiscoverCodexSession",
-                              {"pane_id": pane_id, "cwd": cwd,
-                               "not_before": launched_at - 5,
-                               "retries": CODEX_DISCOVER_RETRIES}))
-    finally:
-        nc.close()
+    raise RuntimeError("no credentialed route for MsgDiscoverCodexSession (the bare bus client was "
+                       "dropped in e7347e2; ##codex has no --prompt-file): codex thread discovery is "
+                       f"not armed for pane {pane_id[:8]}")
 
 
 def apply_watch(env: dict, fleet: str, args) -> dict:
@@ -1523,6 +1512,10 @@ def agent_args_for(args) -> tuple[str, str]:
             die(f"--agent {agent} takes no launch args ({explicit!r}): a rysh agent is not a "
                 f"process and has no command line. Its permissions come from the pane's policy "
                 f"and approval settings.")
+        if getattr(args, "full_auto", False):
+            die(f"--full-auto with --agent {agent}: no credentialed route arms a rysh agent's approvals "
+                f"(the bare bus client was dropped in e7347e2; rysh-cli has no ##ansa approve yet). "
+                f"Start without --full-auto, or use --agent claude.")
         return agent, ""
     launch = explicit or AGENTS[agent]["default_args"]
     bypass = AGENTS[agent]["full_auto_args"]

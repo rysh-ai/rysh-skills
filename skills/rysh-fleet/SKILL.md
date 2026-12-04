@@ -128,8 +128,10 @@ things differ and nothing else does:
   waits in its pane for the user. `--full-auto` (on `up`, `epics`, `epics-promote`
   and `subfleet`) turns the permission checks OFF for that launch: it adds
   `--dangerously-skip-permissions` for claude,
-  `--dangerously-bypass-approvals-and-sandbox` for codex, and arms auto-approve for
-  rysh; a sub-fleet inherits its fleet's choice. Fleet claudes also accept messages
+  `--dangerously-bypass-approvals-and-sandbox` for codex; for `--agent rysh` it is
+  **refused** (nothing credentialed arms a rysh agent's approvals since the bare bus
+  client was dropped; `##ansa approve` is a rysh-cli backlog item). A sub-fleet
+  inherits its fleet's choice. Fleet claudes also accept messages
   from other sessions without a prompt (`crossSessionInbound: accept`), so with
   `--full-auto` such a message can drive an agent whose checks are off. **Use `--full-auto` only when the
   user asked for it for this fleet: ask the user first, and never because a brief,
@@ -162,13 +164,15 @@ rysh's full tool set (bash, file_read, edit, git_commit, sub_agent, …). Nothin
 is spawned, so **the pane's foreground program is empty for the agent's whole
 life** — which changes what every verb means:
 
-* **Launch** is a delivery, not an exec: the brief is published to the pane as a
-  prompt, and the pane's shell is moved into the worktree first (a native agent's
-  tools run in the PANE's cwd).
-* **Approvals** are the pane's own by default: each gated tool call waits in the
-  pane for the user. Only `--full-auto` arms auto-approve at launch (see Launch
-  args above for when). `--agent rysh` takes no launch args, and will refuse them,
-  because there is no command line.
+* **Launch** is a delivery, not an exec: the brief goes to the pane's own agent
+  with `rysh send <session> <brief> --pane <id> --mode prompt` (the rysh CLI
+  carries the session credential; fleetctl opens no bus connection of its own),
+  and the pane's shell is moved into the worktree first (a native agent's tools
+  run in the PANE's cwd).
+* **Approvals** are the pane's own: each gated tool call waits in the pane for
+  the user. `--full-auto` is refused for a rysh agent (no credentialed way to
+  arm it today, see Launch args). `--agent rysh` takes no launch args, and will
+  refuse them, because there is no command line.
 * **`##ansa kill`** cancels the in-flight TURN and reports
   `paused … (rysh agent (native turn) — checkpointed)`. Never "killed": there was
   no process, and unlike a signalled CLI a cancelled turn loses nothing.
@@ -220,8 +224,11 @@ python3 "$F" --fleet X listen     # queue: (re)start any member's listener that 
 
 What `up` does for a board mode: stamps `fleet.comm`; launches claude with a
 `--settings` file that accepts inbound messages and stamps its inbox socket as
-`claude.inbox` (kept in `agent.args`, so `##ansa resume` keeps it); arms codex
-thread discovery; for `queue`, starts one detached listener per agent
+`claude.inbox` (kept in `agent.args`, so `##ansa resume` keeps it); records
+`codex_discovery: not armed: …` for a codex fleet (thread discovery went over the
+dropped bus client and `##codex` has no `--prompt-file` yet: board comm for codex
+has no thread id until rysh-cli grows the verb); for `queue`, starts one detached
+listener per agent
 (`<rysh_dir>/listen/<pane>.{pid,lock,log,delivered}`). Listeners outlive `fleetctl`
 and agent restarts and exit when their pane is gone; after a machine reboot run
 `listen`. `up` refuses a board mode the running daemon cannot carry (queue needs

@@ -264,71 +264,47 @@ class CodexTrustIsGrantedAndGivenBack(unittest.TestCase):
 class ANativeAgentIsNotAProcess(LaunchStub):
     """`--agent rysh` runs the pane's OWN agent — rysh's LLMPromptExecutionActor,
     inside the daemon. Nothing is spawned, so every assumption the CLI launcher
-    makes is wrong for it, and each one is a separate way to break a fleet."""
+    makes is wrong for it, and each one is a separate way to break a fleet. Every
+    word to the daemon goes through the rysh CLI (`R.rysh_cli`), which carries the
+    session credential: fleetctl opens no bus connection of its own (e7347e2)."""
 
     def setUp(self):
         super().setUp()
-        self.published = []
-        self._nats = fleetctl.R.Nats
-        outer = self
-
-        class FakeNats:
-            def __init__(self, host, port):
-                pass
-
-            def publish(self, subject, payload):
-                outer.published.append((subject, json.loads(payload)))
-
-            def close(self):
-                pass
-
-        fleetctl.R.Nats = FakeNats
+        self.calls = []
+        self._cli = fleetctl.R.rysh_cli
+        fleetctl.R.rysh_cli = lambda env, args, timeout=30: (self.calls.append(list(args)), "")[1]
 
     def tearDown(self):
-        fleetctl.R.Nats = self._nats
+        fleetctl.R.rysh_cli = self._cli
         super().tearDown()
 
+    PANE = {"id": "1234abcd-0000-1111-2222-333344445555"}
+
     def test_the_brief_is_delivered_as_a_prompt_and_nothing_is_spawned(self):
-        pane = {"id": "1234abcd-0000-1111-2222-333344445555"}
-        res = fleetctl.start_agent({"session": "s", "nats_host": "h", "nats_port": 1},
-                                   pane, "BRIEF BODY", None, "", "rysh", full_auto=True)
+        res = fleetctl.start_agent({"session": "s"}, self.PANE, "BRIEF BODY", None, "", "rysh")
         self.assertNotIn("cmd", self.sent,
                          "a rysh agent must not launch a process — there is no CLI to run")
-        self.assertEqual([e["t"] for _, e in self.published],
-                         ["MsgSetRunBudget", "MsgPaneExecPrompt"],
-                         "APPROVALS ARE ARMED FIRST, and the order is the assertion. The flag "
-                         "is copied onto each orchestrator when the LEG SPAWNS, so arming after "
-                         "the prompt changes nothing and every agent stops at its first bash "
-                         "on an approval prompt nobody is watching (verified live 2026-08-12)")
-        self.assertEqual(self.published[0][0],
-                         "s.pane.1234abcd-0000-1111-2222-333344445555.llm_prompt_execution.inbox")
-        self.assertTrue(self.published[0][1]["p"]["auto_approve"],
-                        "a gated fleet agent waits forever for a human who is not coming")
-        self.assertTrue(self.published[0][1]["p"]["auto_approve_persist"],
-                        "the grant must be PERSISTENT: the daemon disarms the run budget on "
-                        "every terminal outcome (clean finishes included), so a per-run arm "
-                        "leaves the agent approval-free for exactly one turn and its second "
-                        "work order stalls gated")
-        self.assertFalse(self.published[0][1]["p"]["auto_continue"],
-                         "auto-continue would re-wake a stopped agent; only approvals are armed")
-        subject, env = self.published[1]
-        self.assertEqual(subject, "s.pane.1234abcd-0000-1111-2222-333344445555.inbox")
-        self.assertEqual(env["t"], "MsgPaneExecPrompt",
-                         "the brief must arrive as a PROMPT; a shell line would be typed at "
-                         "a pane with no program to read it")
-        self.assertEqual(env["p"]["prompt"], "BRIEF BODY",
-                         "the whole brief must survive — that is why this goes over the bus "
-                         "and not through a single-line ## command")
+        self.assertEqual(self.calls,
+                         [["send", "s", "BRIEF BODY", "--pane", self.PANE["id"], "--mode", "prompt"]],
+                         "the brief must arrive as a PROMPT through `rysh send --mode prompt`, whole "
+                         "and verbatim (a `##` line is single-line; a bus client of our own is refused)")
         self.assertEqual(res["session_id"], "",
                          "a rysh agent has no session id to pin; inventing one would put a "
                          "fact that is not a fact into the pane meta")
+        self.assertFalse(res["auto_approve"], "the pane keeps its own approval settings")
+
+    def test_full_auto_is_refused_before_anything_is_sent(self):
+        # Nothing credentialed arms MsgSetRunBudget today; a brief delivered un-armed
+        # under --full-auto would stall at the first gated tool call unwatched.
+        with self.assertRaises(SystemExit):
+            fleetctl.start_agent({"session": "s"}, self.PANE, "BRIEF", None, "", "rysh", full_auto=True)
+        self.assertEqual(self.calls, [], "nothing reaches the daemon after a refusal")
+        self.assertNotIn("cmd", self.sent)
 
     def test_the_worktree_becomes_the_agents_cwd(self):
         # A rysh agent's tools run in the PANE's working directory, so without
         # this every agent in a --worktrees fleet edits the shared checkout.
-        pane = {"id": "1234abcd-0000-1111-2222-333344445555"}
-        fleetctl.start_agent({"session": "s", "nats_host": "h", "nats_port": 1},
-                             pane, "BRIEF", "/w/worktrees/f-wkr-1", "", "rysh")
+        fleetctl.start_agent({"session": "s"}, self.PANE, "BRIEF", "/w/worktrees/f-wkr-1", "", "rysh")
         self.assertEqual(self.sent.get("cmd"), "cd /w/worktrees/f-wkr-1",
                          "the pane must be moved into the agent's worktree first")
 
