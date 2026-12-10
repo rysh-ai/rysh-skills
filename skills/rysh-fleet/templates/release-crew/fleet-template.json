@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "name": "release-crew",
+  "description": "release lead + lockstep checker + suite runner + notes/claims writer, for one version",
+  "roles": [
+    {"role": "release-lead", "brief": "brief-release-lead.md", "parent": null,
+     "scope": "fleet", "count": 1, "label": "{fleet}-lead"},
+    {"role": "lockstep", "brief": "brief-lockstep.md", "parent": "release-lead",
+     "scope": "fleet", "count": 1, "label": "{fleet}-lockstep"},
+    {"role": "suite", "brief": "brief-suite.md", "parent": "release-lead",
+     "scope": "fleet", "count": 1, "label": "{fleet}-suite"},
+    {"role": "notes", "brief": "brief-notes.md", "parent": "release-lead",
+     "scope": "fleet", "count": 1, "label": "{fleet}-notes"}
+  ],
+  "defaults": {"agent": "claude"}
+}

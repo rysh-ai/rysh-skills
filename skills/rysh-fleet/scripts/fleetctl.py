@@ -2557,10 +2557,243 @@ ROLE_ALIASES = {
 }
 
 
+# --------------------------------------------------------------------------
+# Templates as files (design 125, FLEET-TPL). The dict above stays the
+# built-in set; a template can also be a directory holding fleet-template.json
+# and its briefs: built-in under ../templates (reviewed with this skill), team
+# under <repo>/.rysh/fleet-templates (shared through the team's git repo),
+# personal under ~/.rysh/fleet-templates. A template is the first text an agent
+# with --dangerously-skip-permissions reads, so loading one is a trust decision:
+# every guard below refuses with its name (T-1..T-6) and builds nothing.
+# --------------------------------------------------------------------------
+
+BUILTIN_TEMPLATE_DIR = os.path.abspath(os.path.join(_HERE, "..", "templates"))
+TEMPLATE_FILE = "fleet-template.json"
+TEMPLATE_KEYS = {"schema", "name", "description", "roles", "defaults", "review_pool_role"}
+TEMPLATE_ROLE_KEYS = {"role", "brief", "parent", "scope", "count", "label"}
+# Only what a template can set and fleetctl applies (15396 INFO: comm/worktrees were accepted, never applied).
+TEMPLATE_DEFAULT_KEYS = {"workers", "agent"}
+TEMPLATE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+TEMPLATE_LABEL = re.compile(r"(?:[a-z0-9-]|\{(?:fleet|unit|slug|n)\})+")
+TEMPLATE_BRIEF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}\.md")
+TEMPLATE_MAX_FILE = 16 * 1024
+TEMPLATE_MAX_BRIEF = 64 * 1024
+TEMPLATE_MAX_COUNT = 8
+FLEET_MAX_MEMBERS = 16
+
+
+def workspace_trusted(env: dict | None = None) -> bool:
+    """Whether this workspace's rysh config is trusted on this machine (WT-3).
+
+    The same answer that decides whether a project config may set upstream or
+    shell commands. Anything but the daemon's own "trusted" line is untrusted.
+    """
+    env = env or R.discover(None)
+    out = R.rysh_exec(env, "##workspace trust status") or ""
+    first = out.strip().splitlines()[0] if out.strip() else ""
+    return first == "workspace: trusted on this machine"
+
+
+def _tpl_refuse(code: str, name: str, why: str) -> None:
+    die(f"{code}: fleet template {name!r} refused: {why}")
+
+
+def load_template_dir(path: str, name: str, source: str) -> dict:
+    """Read and check one template directory; return {name, roles, defaults, ...}."""
+    f = os.path.join(path, TEMPLATE_FILE)
+    try:
+        if os.path.islink(f) or not os.path.isfile(f):
+            _tpl_refuse("T-6", name, f"{TEMPLATE_FILE} is not a regular file")
+        if os.path.getsize(f) > TEMPLATE_MAX_FILE:
+            _tpl_refuse("T-6", name, f"{TEMPLATE_FILE} is over {TEMPLATE_MAX_FILE} bytes")
+        with open(f, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError) as e:
+        _tpl_refuse("T-6", name, f"{TEMPLATE_FILE} does not parse ({type(e).__name__})")
+    if not isinstance(doc, dict):
+        _tpl_refuse("T-6", name, "the file is not a JSON object")
+    extra = set(doc) - TEMPLATE_KEYS
+    if extra:
+        _tpl_refuse("T-2", name, f"unknown keys {sorted(extra)}")
+    if doc.get("schema") != 1 or doc.get("name") != name:
+        _tpl_refuse("T-4", name, "schema must be 1 and name must equal the directory name")
+    defaults = doc.get("defaults") or {}
+    if not isinstance(defaults, dict) or set(defaults) - TEMPLATE_DEFAULT_KEYS:
+        _tpl_refuse("T-2", name, f"defaults may only set {sorted(TEMPLATE_DEFAULT_KEYS)}")
+    if "agent" in defaults and defaults["agent"] not in AGENTS:
+        _tpl_refuse("T-2", name, f"agent must be one of {sorted(AGENTS)}")
+    if "workers" in defaults and not (isinstance(defaults["workers"], int)
+                                      and 1 <= defaults["workers"] <= TEMPLATE_MAX_COUNT):
+        _tpl_refuse("T-4", name, f"defaults.workers must be 1..{TEMPLATE_MAX_COUNT}")
+    roles = doc.get("roles")
+    if not isinstance(roles, list) or not roles:
+        _tpl_refuse("T-4", name, "roles must be a non-empty list")
+    seen: list[str] = []
+    out_roles = []
+    briefs: dict = {}
+    for r in roles:
+        if not isinstance(r, dict) or set(r) - TEMPLATE_ROLE_KEYS:
+            _tpl_refuse("T-2", name, "a role has unknown keys")
+        if set(r) != TEMPLATE_ROLE_KEYS:
+            _tpl_refuse("T-4", name, f"every role needs {sorted(TEMPLATE_ROLE_KEYS)}")
+        role, parent, label, count = r["role"], r["parent"], r["label"], r["count"]
+        if not isinstance(role, str) or not TEMPLATE_NAME.fullmatch(role) or role in seen:
+            _tpl_refuse("T-4", name, "a role name is bad or repeated")
+        if not isinstance(label, str) or len(label) > 40 or not TEMPLATE_LABEL.fullmatch(label):
+            _tpl_refuse("T-4", name, f"label of {role!r} is not [a-z0-9-] with {{fleet}} {{unit}} {{slug}} {{n}}")
+        if (parent is None) != (not seen) or (parent is not None and parent not in seen):
+            _tpl_refuse("T-4", name, f"{role!r}: one head first, and each parent must be an earlier role")
+        if r["scope"] not in ("fleet", "unit"):
+            _tpl_refuse("T-4", name, f"{role!r}: scope must be fleet or unit")
+        if not (count == "workers" or (isinstance(count, int) and 1 <= count <= TEMPLATE_MAX_COUNT)):
+            _tpl_refuse("T-4", name, f"{role!r}: count must be 1..{TEMPLATE_MAX_COUNT} or \"workers\"")
+        brief = r["brief"]
+        bp = os.path.join(path, brief) if isinstance(brief, str) else ""
+        if not isinstance(brief, str) or not TEMPLATE_BRIEF.fullmatch(brief) or ".." in brief:
+            _tpl_refuse("T-3", name, f"{role!r}: brief must be a plain .md file name in the template directory")
+        if os.path.islink(bp) or not os.path.isfile(bp):
+            _tpl_refuse("T-3", name, f"{role!r}: brief is missing or not a regular file")
+        # 15396 LOW-2: read once, without following a link, and keep these bytes:
+        # the agent gets exactly the text that passed the check.
+        try:
+            fd = os.open(bp, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as fh:
+                raw = fh.read(TEMPLATE_MAX_BRIEF + 1)
+            text = raw.decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            _tpl_refuse("T-3", name, f"{role!r}: brief is not a readable UTF-8 file")
+        if len(raw) > TEMPLATE_MAX_BRIEF:
+            _tpl_refuse("T-3", name, f"{role!r}: brief is over {TEMPLATE_MAX_BRIEF} bytes")
+        briefs[brief] = text
+        seen.append(role)
+        out_roles.append(dict(r))
+    pool = doc.get("review_pool_role")
+    if pool is not None and pool not in seen:
+        _tpl_refuse("T-4", name, "review_pool_role must name one of the roles")
+    for b, text in briefs.items():
+        _BRIEF_TEXT[os.path.join(path, b)] = text
+    return {"name": name, "source": source, "dir": path, "roles": out_roles,
+            "description": str(doc.get("description", ""))[:200],
+            "defaults": defaults, "review_pool_role": pool, "briefs": briefs}
+
+
+def template_brief_text(tpl: dict, brief: str) -> str:
+    """The brief text that passed the checks (never re-read from disk)."""
+    return tpl["briefs"][brief]
+
+
+def _template_roots(repo_root: str | None, home: str | None) -> list[tuple[str, str]]:
+    roots = [("built-in", BUILTIN_TEMPLATE_DIR)]
+    if repo_root:
+        roots.append(("team", os.path.join(repo_root, ".rysh", "fleet-templates")))
+    if home:
+        roots.append(("personal", os.path.join(home, ".rysh", "fleet-templates")))
+    return roots
+
+
+def _is_trusted() -> bool:
+    try:
+        return bool(workspace_trusted())
+    except Exception:  # a probe that cannot answer is a no (fail closed)
+        return False
+
+
+def resolve_template(name: str, repo_root: str | None = None, home: str | None = None) -> dict:
+    """Find a template by name: the dict, then built-in, team, personal dirs."""
+    if not isinstance(name, str) or not TEMPLATE_NAME.fullmatch(name):
+        die(f"unknown fleet template {name!r}")
+    builtin = name in TEMPLATES or os.path.isdir(os.path.join(BUILTIN_TEMPLATE_DIR, name))
+    if builtin:  # T-5: loud, so a repo cannot quietly stand in for a built-in shape
+        for source, root in _template_roots(repo_root, home)[1:]:
+            if os.path.isdir(os.path.join(root, name)):
+                _tpl_refuse("T-5", name, f"a {source} template cannot reuse a built-in name")
+    if name in TEMPLATES:
+        return {"name": name, "source": "built-in", "dir": None, "roles": TEMPLATES[name],
+                "description": "", "defaults": {}, "review_pool_role": None}
+    for source, root in _template_roots(repo_root, home):
+        d = os.path.join(root, name)
+        if not os.path.isdir(d):
+            continue
+        # 15396 LOW-1: a linked .rysh, fleet-templates or template dir would let the
+        # briefs come from anywhere; built-in ships inside this skill and is reviewed.
+        if source != "built-in" and any(os.path.islink(x) for x in
+                                         (os.path.dirname(root), root, d)):
+            _tpl_refuse("T-3", name, "the template directory or a parent .rysh dir is a symlink")
+        if source == "team" and not _is_trusted():
+            _tpl_refuse("T-1", name, "team templates load only in a trusted workspace "
+                                     "(##workspace trust status)")
+        return load_template_dir(d, name, source)
+    have = sorted({r["name"] for r in list_templates(repo_root, home, check=False)})
+    die(f"unknown fleet template {name!r} — have: {', '.join(have)}")
+
+
+def list_templates(repo_root: str | None = None, home: str | None = None,
+                   check: bool = True) -> list[dict]:
+    """Every template name with its source; a lower source with the same name is shadowed."""
+    rows, taken = [], set()
+    for name in sorted(TEMPLATES):
+        rows.append({"name": name, "source": "built-in", "description": ""})
+        taken.add(name)
+    for source, root in _template_roots(repo_root, home):
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
+            continue
+        for n in names:
+            if not TEMPLATE_NAME.fullmatch(n) or not os.path.isdir(os.path.join(root, n)):
+                continue
+            row = {"name": n, "source": source, "description": ""}
+            if n in taken:
+                row["shadowed"] = True
+            elif check and source == "built-in":
+                row["description"] = load_template_dir(os.path.join(root, n), n, source)["description"]
+            taken.add(n)
+            rows.append(row)
+    return rows
+
+
+def _repo_root() -> str | None:
+    try:
+        out = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True,
+                             text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.strip() or None if out.returncode == 0 else None
+
+
+def check_fleet_size(roles: list[dict], workers: int, units: int = 1) -> int:
+    total = sum(spec_count(r, workers) * (units if r["scope"] == "unit" else 1) for r in roles)
+    if total > FLEET_MAX_MEMBERS:
+        die(f"a template fleet is capped at {FLEET_MAX_MEMBERS} members; this one would be {total}")
+    return total
+
+
+def effective_workers(tpl: dict, cli_workers: int | None) -> int:
+    if cli_workers is not None:
+        return cli_workers
+    return int((tpl.get("defaults") or {}).get("workers") or 1)
+
+
+_TEMPLATE_CACHE: dict = {}
+_BRIEF_TEXT: dict = {}   # absolute brief path -> the checked text (15396 LOW-2)
+
+
 def template_specs(name: str) -> list[dict]:
-    if name not in TEMPLATES:
-        die(f"unknown fleet template {name!r} — have: {', '.join(sorted(TEMPLATES))}")
-    return TEMPLATES[name]
+    if name in TEMPLATES:
+        return TEMPLATES[name]
+    if name not in _TEMPLATE_CACHE:
+        _TEMPLATE_CACHE[name] = resolve_template(name, repo_root=_repo_root(),
+                                                 home=os.path.expanduser("~"))
+    return _TEMPLATE_CACHE[name]["roles"]
+
+
+def template_brief_path(name: str, brief: str) -> str | None:
+    """The brief file of a file template, or None for a references/ brief."""
+    if name in TEMPLATES:
+        return None
+    template_specs(name)
+    d = _TEMPLATE_CACHE[name]["dir"]
+    return os.path.join(d, brief) if d else None
 
 
 def spec_count(spec: dict, workers: int) -> int:
@@ -2598,6 +2831,9 @@ def top_role(man: dict) -> str:
 # --------------------------------------------------------------------------
 
 def template(name: str) -> str:
+    # A file template's brief arrives as the absolute path the loader checked (T-3).
+    if os.path.isabs(name):
+        return _BRIEF_TEXT[name]   # a file template's brief: the checked bytes only
     path = os.path.join(_HERE, "..", "references", f"{name}.md")
     with open(os.path.abspath(path)) as fh:
         return fh.read()
@@ -2701,6 +2937,11 @@ def op_up(env: dict, args, units: list[dict] | None = None) -> dict:
             f"first, or pass --replace to overwrite the manifest")
 
     specs_for_count = template_specs(args.template)
+    if args.template in TEMPLATES:
+        args.workers = 1 if args.workers is None else args.workers
+    else:  # a file template (design 125): its workers default, and the 16-member cap
+        args.workers = effective_workers(_TEMPLATE_CACHE[args.template], args.workers)
+        check_fleet_size(specs_for_count, args.workers, len(units))
     total = sum(len(units) * spec_count(sp, args.workers) if sp["scope"] == "unit"
                 else spec_count(sp, args.workers) for sp in specs_for_count)
     if args.dry_run:
@@ -2819,6 +3060,7 @@ def op_up(env: dict, args, units: list[dict] | None = None) -> dict:
     man = {"fleet": fleet, "tab": tab, "created": int(time.time()),
            "workspace": env["workspace"], "roadmap_dir": roadmap_dir,
            "source": args.source, "template": args.template, "owns_tab": owns_tab,
+           "review_pool_role": (_TEMPLATE_CACHE.get(args.template) or {}).get("review_pool_role"),
            "board": board_info,
            "global_board": getattr(args, "global_board", "") or "",
            "web_sync": getattr(args, "web_sync", "root") or "root",
@@ -2967,6 +3209,8 @@ def build_brief(env: dict, man: dict, p: dict, args) -> str:
     spec = next((sp for sp in template_specs(man.get("template", "three-tier"))
                  if sp["role"] == p["role"]), None)
     brief = spec["brief"] if spec else f"brief-{p['role']}"
+    if spec:
+        brief = template_brief_path(man.get("template", "three-tier"), brief) or brief
 
     # COMPATIBILITY ALIASES for the briefs that shipped before roles were data.
     # brief-worker says {{MANAGER}}, brief-manager says {{CEO}} and {{WORKERS}};
@@ -3588,10 +3832,12 @@ def add_build_args(p):
                    help="derive units from buildable components under --from")
     p.add_argument("--max-units", type=int, default=30)
     p.add_argument("--limit", type=int, default=0, help="use only the first N units")
-    p.add_argument("--workers", type=int, default=1, help="workers per manager")
-    p.add_argument("--template", default="three-tier", choices=sorted(TEMPLATES),
-                   help="the org chart to build: three-tier (ceo/manager/worker) "
-                        "or epic (roadmap-manager/ceo/fleet-manager/worker)")
+    p.add_argument("--workers", type=int, default=None,
+                   help="workers per manager (default 1, or the template's own default)")
+    p.add_argument("--template", default="three-tier",
+                   help="the org chart to build: three-tier (ceo/manager/worker), "
+                        "epic (roadmap-manager/ceo/fleet-manager/worker), review-crew, "
+                        "release-crew, bug-fix-crew, or a team template (`fleetctl templates`)")
     p.add_argument("--mission", default="", help="one line: what this fleet is for")
     p.add_argument("--roadmap-dir", default="new_roadmap/fleet",
                    help="where each agent's own roadmap file lives (text only)")
@@ -3853,6 +4099,8 @@ def main() -> None:
     q.add_argument("--mission", default="")
     q.add_argument("--roadmap-dir", default="new_roadmap/fleet")
 
+    q = sub.add_parser("templates", help="list fleet templates: built-in, team, personal (design 125)")
+
     q = sub.add_parser("down", help="close the fleet's panes")
     q.add_argument("--keep-ceo", action="store_true")
     q.add_argument("--keep-worktrees", action="store_true")
@@ -3874,6 +4122,8 @@ def main() -> None:
         return out([f[:-5] for f in sorted(os.listdir(d)) if f.endswith(".json")])
     if args.cmd == "units":
         return out(discover_units(args))
+    if args.cmd == "templates":
+        return out(list_templates(_repo_root(), os.path.expanduser("~")))
     if args.cmd == "epics":
         return out(op_epics(env, args))
     if args.cmd == "epics-promote":

@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "name": "review-crew",
+  "description": "one review lead + N reviewers; each change goes to one sticky random reviewer",
+  "roles": [
+    {"role": "review-lead", "brief": "brief-review-lead.md", "parent": null,
+     "scope": "fleet", "count": 1, "label": "{fleet}-lead"},
+    {"role": "reviewer", "brief": "brief-reviewer.md", "parent": "review-lead",
+     "scope": "fleet", "count": "workers", "label": "{fleet}-rev{n}"}
+  ],
+  "defaults": {"workers": 3, "agent": "claude"},
+  "review_pool_role": "reviewer"
+}

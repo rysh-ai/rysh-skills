@@ -90,6 +90,22 @@ Key flags: `--template three-tier|epic|epic-flat|epic-quad|duo|portfolio` ·
 chain instead of opening a lane) · `--agent claude|codex` · `--agent-args`
 (`--claude-args` is the older spelling and still overrides).
 
+## Crews in one command — `review-crew`, `release-crew`, `bug-fix-crew`, team templates (design 125)
+
+```sh
+python3 "$F" templates                                                   # every name + where it comes from
+python3 "$F" --fleet pr-482 up --template review-crew --from review-queue.md       # 1 lead + 3 reviewers
+python3 "$F" --fleet v0.2.27 up --template release-crew --from RELEASING.md        # lead, lockstep, suite, notes
+python3 "$F" --fleet bugs-1204 up --template bug-fix-crew --from bugs.md           # triage lead, 2 fixers, verifier
+```
+
+A template is a directory: `fleet-template.json` (the role specs above, as JSON) plus its briefs. Built-in ones sit
+in `templates/` here. **A team shares its own** by committing `<repo>/.rysh/fleet-templates/<name>/`; it loads only
+in a trusted workspace (`##workspace trust status`). Personal drafts go in `~/.rysh/fleet-templates/<name>/`. The
+loader refuses, by name, unknown keys or process knobs (no args/env/command; `agent` only claude/codex/rysh), briefs
+that are paths, links or over 64 KiB, a bad chain or label, a reused built-in name, and fleets over 16 members.
+review-crew pools its `reviewer` role for `reviewpool.py`, bug-fix-crew its `verifier` (or pass `--role`).
+
 ## One lead, one worker per epic — `--template portfolio`
 
 For "an agent on every epic of the roadmap, all at once": one **portfolio lead**

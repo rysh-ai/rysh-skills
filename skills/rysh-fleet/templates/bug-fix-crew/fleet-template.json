@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "name": "bug-fix-crew",
+  "description": "triage lead + N fixers + one verifier; every fix goes to the verifier before it lands",
+  "roles": [
+    {"role": "triage-lead", "brief": "brief-triage-lead.md", "parent": null,
+     "scope": "fleet", "count": 1, "label": "{fleet}-lead"},
+    {"role": "fixer", "brief": "brief-fixer.md", "parent": "triage-lead",
+     "scope": "fleet", "count": "workers", "label": "{fleet}-fix{n}"},
+    {"role": "verifier", "brief": "brief-verifier.md", "parent": "triage-lead",
+     "scope": "fleet", "count": 1, "label": "{fleet}-verify"}
+  ],
+  "defaults": {"workers": 2, "agent": "claude"},
+  "review_pool_role": "verifier"
+}

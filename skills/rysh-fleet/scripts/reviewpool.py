@@ -81,10 +81,13 @@ def state_txn(env: dict, fleet: str):
         os.close(fd)
 
 
-def reviewers(man: dict) -> list[dict]:
-    pool = [m for m in FC.roster(man) if m.get("role") == REVIEWER_ROLE]
+def reviewers(man: dict, role: str | None = None) -> list[dict]:
+    # --role wins; else the role a fleet template named (design 125: review-crew
+    # pools `reviewer`); else `ceo`, so a fleet built before templates keeps its pool.
+    want = role or man.get("review_pool_role") or REVIEWER_ROLE
+    pool = [m for m in FC.roster(man) if m.get("role") == want]
     if not pool:
-        FC.die(f"fleet {man['fleet']!r} has no member with role {REVIEWER_ROLE!r}")
+        FC.die(f"fleet {man['fleet']!r} has no member with role {want!r}")
     return pool
 
 
@@ -92,11 +95,12 @@ def _ident(m: dict) -> dict:
     return {"label": m["label"], "pane": m["pane"]}
 
 
-def pick(env: dict, man: dict, task: str, reroll: bool = False) -> dict:
+def pick(env: dict, man: dict, task: str, reroll: bool = False,
+         role: str | None = None) -> dict:
     task = task.strip()
     if not task:
         FC.die("--task must not be empty")
-    pool = reviewers(man)
+    pool = reviewers(man, role)
     by_pane = {m["pane"]: m for m in pool}
     with state_txn(env, man["fleet"]) as st:
         cur = st["assignments"].get(task)
@@ -127,6 +131,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="reviewpool", description=__doc__.split("\n")[0])
     ap.add_argument("--session")
     ap.add_argument("--fleet", required=True)
+    ap.add_argument("--role", help="the pool role (default: the fleet template's, else ceo)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("pick", help="random reviewer for a task (sticky)")
     p.add_argument("--task", required=True)
@@ -148,9 +153,9 @@ def main(argv=None) -> int:
     man = FC.load_manifest(env, a.fleet)
 
     if a.cmd == "pool":
-        res = [_ident(m) for m in reviewers(man)]
+        res = [_ident(m) for m in reviewers(man, a.role)]
     elif a.cmd == "pick":
-        res = pick(env, man, a.task, a.reroll)
+        res = pick(env, man, a.task, a.reroll, a.role)
     elif a.cmd == "list":
         with state_txn(env, man["fleet"]) as st:
             res = st["assignments"]
@@ -165,7 +170,7 @@ def main(argv=None) -> int:
             if not os.path.isfile(body_file) or body_file.startswith(("/dev/", "/proc/")):
                 FC.die(f"--file must be a regular file on disk, got {a.file!r}")
         sender = FC.resolve(man, a.sender) if a.sender else FC.me(env, man)
-        chosen = pick(env, man, a.task, a.reroll)
+        chosen = pick(env, man, a.task, a.reroll, a.role)
         rcpt = FC.resolve(man, chosen["pane"])
         body = a.text or ""
         prefix = f"[review task {a.task}] "
